@@ -6,18 +6,24 @@
 del-co-water-usage/
 ├── custom_components/
 │   └── delco_water/
-│       ├── __init__.py          # Integration setup and coordinator
+│       ├── __init__.py          # Integration setup
 │       ├── api.py               # API client for Del-Co Water
+│       ├── brand/               # Icons and logos shown by Home Assistant (generated)
 │       ├── config_flow.py       # Configuration flow
 │       ├── const.py             # Constants
+│       ├── coordinator.py       # Data updates and Energy Dashboard statistics
 │       ├── manifest.json        # Integration metadata
 │       ├── sensor.py            # Sensor entities
 │       ├── strings.json         # UI strings
 │       └── translations/
 │           └── en.json          # English translations
+├── brand/                       # Source art for the brand images
+├── scripts/
+│   └── build_brand.py           # Builds custom_components/delco_water/brand/
 ├── tests/
-│   ├── test_api.py              # Test suite (requires Home Assistant)
-│   └── test_api_standalone.py  # Standalone test suite
+│   ├── test_api_standalone.py   # Live API harness (needs .env credentials)
+│   ├── test_bill_pdf_urls.py    # Unit tests: bill PDF URL retrieval
+│   └── test_billing_with_usage.py  # Unit tests: skipping recorded bills
 ├── .env                         # Environment variables (DO NOT COMMIT)
 ├── .env.example                 # Environment variables template
 ├── .gitignore                   # Git ignore rules
@@ -128,6 +134,27 @@ This will:
 - Fetch IC data
 - Fetch monthly usage data
 - Attempt to fetch daily usage data (may not be available for non-AMI meters)
+
+Unit tests (no credentials or network needed):
+
+```bash
+cd tests && python -m unittest test_bill_pdf_urls test_billing_with_usage
+```
+
+## Brand Images
+
+Home Assistant 2026.3+ shows a custom integration's icon and logo from
+`custom_components/delco_water/brand/`. Those eight PNGs (`icon`, `logo` and their
+`dark_` variants, each at 1x and `@2x`) are generated from the source art in
+`brand/` (`icon@2x.png`, `logo@2x.png`; the SVGs are the editable originals).
+After changing the source art, rebuild them:
+
+```bash
+python scripts/build_brand.py
+```
+
+The script trims transparent edges, squares the icon, and for the dark variants
+turns the black lettering light and fills the water drop white.
 
 ## Home Assistant Integration
 

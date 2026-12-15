@@ -133,9 +133,26 @@ Total size: ~8KB
 
 3. **Verify update**:
    - Go to Settings → Devices & Services → Del-Co Water
-   - Check that version matches `manifest.json` (currently 0.2.0)
+   - Check that the version shown matches `version` in `manifest.json`
+
+---
+
+## Releasing (HACS)
+
+HACS installs from **GitHub releases**, not bare tags: the tag of the latest release is the version users see.
+
+1. Set `version` in `custom_components/delco_water/manifest.json` (betas: `0.3.5-beta.1`; final: `0.3.5`)
+2. Commit, then tag the commit with the same version prefixed by `v` (`v0.3.5-beta.1`) and push the tag
+3. Create a GitHub release from the tag. Mark betas as **pre-release** — HACS only offers them to users who enable beta versions for the repository
+4. Check that the Validate workflow (HACS, hassfest, unit tests) passes
 
 ### Version-Specific Notes
+
+#### v0.3.5 - Home Assistant 2026.12 compatibility
+- **Fix**: Setup failed on recent Home Assistant with "Statistics metadata must specify mean_type"; the Energy Dashboard statistics now declare `mean_type` and `unit_class`
+- **Faster refreshes**: bills already in the statistics are no longer downloaded or parsed; bills missed while setup was failing are backfilled on the first refresh after updating
+- **Branding**: icons and logos (including dark-mode variants) now ship with the integration
+- **Requires** Home Assistant 2026.3 or newer
 
 #### v0.2.0 - Statistics Support
 - **New feature**: Historical data now available in Energy Dashboard

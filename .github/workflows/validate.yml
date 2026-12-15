@@ -5,19 +5,43 @@ on:
   pull_request:
   schedule:
     - cron: "0 0 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
 
 jobs:
-  validate:
+  validate-hacs:
     runs-on: ubuntu-latest
-    name: Validate
+    name: HACS validation
     steps:
-      - uses: actions/checkout@v3
-
       - name: HACS validation
         uses: hacs/action@main
         with:
           category: integration
-        continue-on-error: true
+
+  validate-hassfest:
+    runs-on: ubuntu-latest
+    name: Hassfest validation
+    steps:
+      - uses: actions/checkout@v5
 
       - name: Hassfest validation
         uses: home-assistant/actions/hassfest@master
+
+  tests:
+    runs-on: ubuntu-latest
+    name: Unit tests
+    steps:
+      - uses: actions/checkout@v5
+
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.13"
+
+      - name: Install dependencies
+        run: pip install pdfplumber requests pycognito
+
+      - name: Run unit tests
+        working-directory: tests
+        run: python -m unittest test_bill_pdf_urls test_billing_with_usage

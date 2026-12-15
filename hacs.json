@@ -1,5 +1,4 @@
 {
   "name": "Del-Co Water",
-  "render_readme": true,
-  "homeassistant": "2023.1.0"
+  "homeassistant": "2026.3.0"
 }
