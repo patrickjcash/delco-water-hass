@@ -20,5 +20,5 @@
     "pycognito==2024.5.1",
     "pdfplumber>=0.10.0"
   ],
-  "version": "0.3.5-beta.1"
+  "version": "0.3.5"
 }
