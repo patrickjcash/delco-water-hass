@@ -5,7 +5,7 @@ from datetime import datetime, timedelta
 from io import BytesIO
 import logging
 import re
-from typing import Any
+from typing import Any, Callable
 
 import pdfplumber
 import requests
@@ -411,27 +411,40 @@ class DelCoWaterAPI:
         self,
         start_date: str | None = None,
         end_date: str | None = None,
+        billing_data: dict[str, Any] | None = None,
+        skip_bill: Callable[[dict[str, Any]], bool] | None = None,
     ) -> list[dict[str, Any]]:
         """Get billing history enriched with per-period usage from PDFs.
 
-        This method fetches billing history and then downloads/parses each
-        bill PDF to extract the actual usage for each billing period.
+        Downloads and parses the PDF of each bill to extract the actual usage
+        for its billing period. Bills for which ``skip_bill`` returns True are
+        left out before anything is downloaded.
 
         Args:
-            start_date: Start date in YYYY-MM-DD format (defaults to 1 year ago)
+            start_date: Start date in YYYY-MM-DD format (defaults to 3 years ago)
             end_date: End date in YYYY-MM-DD format (defaults to today)
+            billing_data: Billing history already fetched with
+                get_billing_history; fetched here when omitted
+            skip_bill: Called with each raw billing record; return True to
+                skip it (for example, because it is already recorded)
 
         Returns:
             List of billing records with usage data included
         """
-        billing_data = self.get_billing_history(start_date, end_date)
+        if billing_data is None:
+            billing_data = self.get_billing_history(start_date, end_date)
         results = []
+        skipped = 0
 
         for bill in billing_data.get("billing", []):
             bill_id = bill.get("billId")
             bill_date = bill.get("billDate")
 
             if not bill_id or not bill_date:
+                continue
+
+            if skip_bill and skip_bill(bill):
+                skipped += 1
                 continue
 
             pdf_content = self.get_bill_pdf(bill_id, bill_date)
@@ -469,7 +482,9 @@ class DelCoWaterAPI:
 
         results.sort(key=lambda x: _parse_date(x["service_to"]))
 
-        _LOGGER.info(
-            "Retrieved %d billing records with usage data", len(results)
+        _LOGGER.debug(
+            "Parsed %d new bill PDFs (skipped %d already recorded)",
+            len(results),
+            skipped,
         )
         return results

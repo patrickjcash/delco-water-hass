@@ -1,8 +1,11 @@
 """DataUpdateCoordinator for Del-Co Water."""
 from __future__ import annotations
 
+from collections.abc import Callable
+from datetime import date, datetime, timedelta, timezone
+from functools import partial
 import logging
-from datetime import datetime, timedelta, timezone
+from typing import Any
 
 from homeassistant.components.recorder import get_instance
 from homeassistant.components.recorder.statistics import (
@@ -10,7 +13,9 @@ from homeassistant.components.recorder.statistics import (
     async_add_external_statistics,
     get_last_statistics,
 )
+from homeassistant.config_entries import ConfigEntry
 from homeassistant.core import HomeAssistant
+from homeassistant.helpers.storage import Store
 from homeassistant.helpers.update_coordinator import DataUpdateCoordinator, UpdateFailed
 from homeassistant.util import dt as dt_util
 
@@ -18,26 +23,56 @@ from .api import DelCoWaterAPI
 from .const import (
     CONSUMPTION_METADATA,
     COST_METADATA,
+    DOMAIN,
     FREQUENCY_MONTHLY,
     STATISTIC_CONSUMPTION,
     STATISTIC_COST,
+    STORAGE_VERSION,
 )
 
 _LOGGER = logging.getLogger(__name__)
 
 
+def storage_key(entry_id: str) -> str:
+    """Return the storage key for a config entry's record of recorded bills."""
+    return f"{DOMAIN}.{entry_id}.recorded_bills"
+
+
+def _parse_bill_date(value: Any) -> date | None:
+    """Parse a billing-history date (YYYY-MM-DD, ISO timestamp or MM/DD/YY[YY])."""
+    if not isinstance(value, str) or not value:
+        return None
+    try:
+        return datetime.fromisoformat(value).date()
+    except ValueError:
+        pass
+    for fmt in ("%m/%d/%Y", "%m/%d/%y"):
+        try:
+            return datetime.strptime(value, fmt).date()
+        except ValueError:
+            continue
+    return None
+
+
 class DelCoWaterCoordinator(DataUpdateCoordinator):
     """Del-Co Water data update coordinator."""
 
-    def __init__(self, hass: HomeAssistant, api: DelCoWaterAPI) -> None:
+    def __init__(
+        self, hass: HomeAssistant, api: DelCoWaterAPI, entry: ConfigEntry
+    ) -> None:
         """Initialize the coordinator."""
         super().__init__(
             hass,
             _LOGGER,
+            config_entry=entry,
             name="Del-Co Water",
             update_interval=timedelta(hours=24),
         )
         self.api = api
+        self._store: Store[dict[str, list[str]]] = Store(
+            hass, STORAGE_VERSION, storage_key(entry.entry_id)
+        )
+        self._recorded_bill_ids: set[str] | None = None
 
     async def _async_update_data(self) -> dict:
         """Fetch data from API and insert statistics."""
@@ -46,12 +81,6 @@ class DelCoWaterCoordinator(DataUpdateCoordinator):
             await self.hass.async_add_executor_job(self.api.authenticate)
             account_data = await self.hass.async_add_executor_job(self.api.get_account)
 
-            # Fetch billing with usage from PDFs (new method)
-            billing_with_usage = await self.hass.async_add_executor_job(
-                self.api.get_billing_with_usage
-            )
-
-            # Also fetch regular billing/payment for sensors
             billing_data = await self.hass.async_add_executor_job(
                 self.api.get_billing_history
             )
@@ -64,20 +93,70 @@ class DelCoWaterCoordinator(DataUpdateCoordinator):
                 self.api.get_usage, FREQUENCY_MONTHLY
             )
 
-            data = {
-                "account": account_data,
-                "usage": usage_data,
-                "billing": billing_data,
-                "payment": payment_data,
-                "billing_with_usage": billing_with_usage,
-            }
-
-            # Insert statistics for Energy Dashboard using PDF-parsed data
-            await self._insert_statistics(data)
-
-            return data
+            # Download and parse only the PDFs of bills not yet in the
+            # statistics: usage per billing period is only printed on the bill
+            last_time, consumption_sum, cost_sum = await self._get_last_stats()
+            skip_bill = await self._async_recorded_bill_filter(last_time)
+            new_bills = await self.hass.async_add_executor_job(
+                partial(
+                    self.api.get_billing_with_usage,
+                    billing_data=billing_data,
+                    skip_bill=skip_bill,
+                )
+            )
         except Exception as err:
             raise UpdateFailed(f"Error communicating with API: {err}") from err
+
+        # Insert statistics for the Energy Dashboard from the parsed bills
+        recorded = self._insert_statistics(
+            new_bills, last_time, consumption_sum, cost_sum
+        )
+        await self._async_mark_recorded(recorded)
+
+        return {
+            "account": account_data,
+            "usage": usage_data,
+            "billing": billing_data,
+            "payment": payment_data,
+        }
+
+    async def _async_recorded_bill_filter(
+        self, last_time: datetime | None
+    ) -> Callable[[dict[str, Any]], bool]:
+        """Return a filter that is True for bills already in the statistics.
+
+        A bill is issued after its meter read, so one dated on or before the
+        last recorded read is already recorded. The latest recorded bill is
+        dated after its own read, so its ID is remembered in storage instead.
+        """
+        if self._recorded_bill_ids is None:
+            stored = await self._store.async_load() or {}
+            self._recorded_bill_ids = set(stored.get("bill_ids", []))
+
+        if last_time is None:
+            # No statistics yet (or they were deleted): import every bill
+            return lambda bill: False
+
+        recorded_ids = frozenset(self._recorded_bill_ids)
+        last_read_date = dt_util.as_local(last_time).date()
+
+        def skip_bill(bill: dict[str, Any]) -> bool:
+            if str(bill.get("billId")) in recorded_ids:
+                return True
+            bill_date = _parse_bill_date(bill.get("billDate"))
+            return bill_date is not None and bill_date <= last_read_date
+
+        return skip_bill
+
+    async def _async_mark_recorded(self, bill_ids: set[str]) -> None:
+        """Remember bills whose usage is now in the statistics."""
+        assert self._recorded_bill_ids is not None
+        if bill_ids <= self._recorded_bill_ids:
+            return
+        self._recorded_bill_ids |= bill_ids
+        await self._store.async_save(
+            {"bill_ids": sorted(self._recorded_bill_ids)}
+        )
 
     def _parse_service_date(self, date_str: str) -> datetime:
         """Parse service date to timezone-aware datetime.
@@ -150,20 +229,8 @@ class DelCoWaterCoordinator(DataUpdateCoordinator):
 
         return None, 0.0
 
-    async def _insert_statistics(self, data: dict) -> None:
-        """Insert long-term statistics for consumption and cost.
-
-        This method uses PDF-parsed billing data to insert aligned usage and
-        cost statistics. Both are recorded at the service_to (meter read) date
-        to ensure proper alignment in the Energy Dashboard.
-        """
-        billing_with_usage = data.get("billing_with_usage", [])
-
-        if not billing_with_usage:
-            _LOGGER.warning("No billing data with usage available from PDFs")
-            return
-
-        # Get last inserted statistics to avoid duplicates and continue sums
+    async def _get_last_stats(self) -> tuple[datetime | None, float, float]:
+        """Return the last recorded meter-read time and both cumulative sums."""
         last_consumption_time, consumption_sum = await self._get_last_stat(
             STATISTIC_CONSUMPTION
         )
@@ -174,19 +241,42 @@ class DelCoWaterCoordinator(DataUpdateCoordinator):
         )
         _LOGGER.debug("Last cost: time=%s, sum=%s", last_cost_time, cost_sum)
 
-        # Build statistics lists — only for new bills
-        consumption_statistics = []
-        cost_statistics = []
-
         # Use the earlier of the two last-stat times to determine cutoff
-        last_time = None
         if last_consumption_time and last_cost_time:
             last_time = min(last_consumption_time, last_cost_time)
         else:
             last_time = last_consumption_time or last_cost_time
 
+        return last_time, consumption_sum, cost_sum
+
+    def _insert_statistics(
+        self,
+        bills: list[dict[str, Any]],
+        last_time: datetime | None,
+        consumption_sum: float,
+        cost_sum: float,
+    ) -> set[str]:
+        """Insert long-term statistics for consumption and cost.
+
+        Uses PDF-parsed billing data to insert aligned usage and cost
+        statistics. Both are recorded at the service_to (meter read) date
+        to ensure proper alignment in the Energy Dashboard.
+
+        Returns:
+            IDs of the bills that are now in the statistics (inserted now or
+            found already recorded); a bill that failed is left out, so it is
+            tried again on the next refresh.
+        """
+        recorded: set[str] = set()
+        if not bills:
+            _LOGGER.debug("No new bills to record")
+            return recorded
+
+        consumption_statistics = []
+        cost_statistics = []
+
         # Process billing data (already sorted by service_to in API)
-        for bill in billing_with_usage:
+        for bill in bills:
             try:
                 # Parse service_to date as the statistics timestamp
                 # This is when the meter was read
@@ -194,6 +284,7 @@ class DelCoWaterCoordinator(DataUpdateCoordinator):
 
                 # Skip bills we've already recorded
                 if last_time and period_start <= last_time:
+                    recorded.add(str(bill["bill_id"]))
                     continue
 
                 # Get values
@@ -219,6 +310,7 @@ class DelCoWaterCoordinator(DataUpdateCoordinator):
                         sum=cost_sum,  # Cumulative total
                     )
                 )
+                recorded.add(str(bill["bill_id"]))
 
             except (ValueError, TypeError, KeyError) as err:
                 _LOGGER.warning("Failed to process billing record %s: %s", bill, err)
@@ -249,3 +341,5 @@ class DelCoWaterCoordinator(DataUpdateCoordinator):
             )
         else:
             _LOGGER.debug("No new cost statistics to insert")
+
+        return recorded
